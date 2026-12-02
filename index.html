@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page Mapper</title>
+<style>
+  :root{--bg:#14171c;--panel:#1d222a;--line:#2f3744;--text:#eef1f5;--muted:#9aa5b5;--accent:#6cb6ff;--warn:#ffb86b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:18px/1.55 Georgia,"Times New Roman",serif;padding:16px;max-width:760px;margin-inline:auto}
+  h1{font-size:1.5rem;margin:0 0 4px}
+  h2{font-size:1.15rem;margin:0 0 8px;color:var(--accent)}
+  p.sub{color:var(--muted);margin:0 0 16px;font-size:.95rem}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+  button,label.btn{display:block;width:100%;background:var(--accent);color:#08121c;border:0;border-radius:10px;padding:14px;font:600 1rem system-ui,sans-serif;text-align:center;cursor:pointer;margin-top:10px}
+  button.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+  button:disabled{opacity:.5}
+  input[type=password],input[type=text]{width:100%;padding:12px;border-radius:8px;border:1px solid var(--line);background:#0f1217;color:var(--text);font-size:1rem}
+  input[type=file]{display:none}
+  #preview{max-width:100%;border-radius:8px;margin-top:10px;display:none}
+  #chart{overflow:auto;background:#0f1217;border-radius:8px;padding:8px;touch-action:pan-x pan-y pinch-zoom}
+  #chart svg{max-width:none;height:auto}
+  ul{padding-left:20px;margin:0} li{margin-bottom:8px}
+  .node{display:inline-block;margin:4px 6px 4px 0;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:#0f1217;color:var(--text);font:.95rem system-ui,sans-serif;width:auto;margin-top:4px}
+  .q{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
+  .ans{color:var(--muted);display:none;margin-top:6px}
+  #status{color:var(--warn);font:.95rem system-ui,sans-serif;min-height:1.2em}
+  details summary{cursor:pointer;color:var(--muted);font:.95rem system-ui,sans-serif}
+</style>
+</head>
+<body>
+<h1>Page Mapper</h1>
+<p class="sub">Photo of a page in, flowchart and thinking rules out.</p>
+
+<div class="card">
+  <details id="keybox">
+    <summary>Gemini API key (saved only on this device)</summary>
+    <p class="sub">Free key: aistudio.google.com, then Get API key.</p>
+    <input type="password" id="key" placeholder="Paste key" autocomplete="off">
+    <button class="ghost" id="savekey">Save key</button>
+  </details>
+</div>
+
+<div class="card">
+  <label class="btn" for="cam">Take photo of page</label>
+  <input type="file" id="cam" accept="image/*" capture="environment">
+  <label class="btn ghost" style="background:transparent;color:var(--text);border:1px solid var(--line)" for="pick">Choose from gallery</label>
+  <input type="file" id="pick" accept="image/*">
+  <img id="preview" alt="Page preview">
+  <button id="go" disabled>Map this page</button>
+  <div id="status"></div>
+</div>
+
+<div id="out" style="display:none">
+  <div class="card"><h2>Big picture</h2><div id="big"></div></div>
+  <div class="card"><h2>Flowchart</h2><div id="chart"></div>
+    <div id="nodes" style="margin-top:8px"></div>
+  </div>
+  <div class="card"><h2>How to think about it</h2><ul id="rules"></ul></div>
+  <div class="card"><h2>Quick check</h2><div id="checks"></div></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mermaid/10.9.3/mermaid.min.js"></script>
+<script>
+const MODEL = "gemini-2.5-flash";
+const $ = id => document.getElementById(id);
+let imgB64 = null, imgType = "image/jpeg", pageContext = "";
+
+mermaid.initialize({startOnLoad:false, theme:"dark", securityLevel:"strict", flowchart:{htmlLabels:true, useMaxWidth:false}});
+
+try { const k = localStorage.getItem("gkey"); if (k) $("key").value = k; else $("keybox").open = true; } catch(e){ $("keybox").open = true; }
+$("savekey").onclick = () => { try { localStorage.setItem("gkey", $("key").value.trim()); $("status").textContent = "Key saved."; $("keybox").open = false; } catch(e){ $("status").textContent = "Could not save key on this browser."; } };
+
+async function shrink(file){
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width*scale); c.height = Math.round(bmp.height*scale);
+  c.getContext("2d").drawImage(bmp,0,0,c.width,c.height);
+  const url = c.toDataURL("image/jpeg",0.85);
+  return url;
+}
+async function onFile(e){
+  const f = e.target.files[0]; if(!f) return;
+  try{
+    const url = await shrink(f);
+    imgB64 = url.split(",")[1]; imgType = "image/jpeg";
+    $("preview").src = url; $("preview").style.display = "block";
+    $("go").disabled = false; $("status").textContent = "";
+  }catch(err){ $("status").textContent = "Could not read that image."; }
+}
+$("cam").onchange = onFile; $("pick").onchange = onFile;
+
+const SYSTEM = `You are a visual-spatial learning coach. The reader struggles with dense paragraphs and learns best from structure and step-by-step logic.
+Read the page image and respond with ONLY valid JSON (no markdown fences) in this shape:
+{
+ "big_picture": "one sentence: the core problem or idea the page solves",
+ "mermaid": "flowchart TD ... (valid Mermaid flowchart; short labels under 6 words; use only plain letters, numbers and spaces inside labels; node ids like A, B, C; show how concepts connect, cause and effect, or decision paths; 6 to 12 nodes)",
+ "nodes": ["short name of each key concept in the flowchart"],
+ "rules": ["3 to 5 simple rules or mental triggers"],
+ "checks": [{"q":"question","a":"short answer"},{"q":"question","a":"short answer"}]
+}`;
+
+function clean(t){ return t.replace(/```json|```/g,"").trim(); }
+
+async function callGemini(parts){
+  const key = $("key").value.trim();
+  if(!key) throw new Error("Add your Gemini API key first.");
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,{
+    method:"POST",
+    headers:{"Content-Type":"application/json","x-goog-api-key":key},
+    body: JSON.stringify({
+      systemInstruction:{parts:[{text:SYSTEM}]},
+      contents:[{role:"user",parts}],
+      generationConfig:{responseMimeType:"application/json"}
+    })
+  });
+  if(!r.ok){ const t = await r.text(); throw new Error("Gemini error " + r.status + ". Check your key and try again."); }
+  const d = await r.json();
+  const txt = d.candidates?.[0]?.content?.parts?.map(p=>p.text||"").join("") || "";
+  return JSON.parse(clean(txt));
+}
+
+let n = 0;
+async function render(data){
+  $("big").textContent = data.big_picture || "";
+  try{
+    const {svg} = await mermaid.render("m"+(++n), data.mermaid);
+    $("chart").innerHTML = svg;
+  }catch(e){
+    $("chart").textContent = "Chart could not be drawn. Tap Map this page to retry.";
+  }
+  $("nodes").innerHTML = "";
+  (data.nodes||[]).forEach(name=>{
+    const b = document.createElement("button");
+    b.className = "node"; b.textContent = "Break down: " + name;
+    b.onclick = () => drill(name);
+    $("nodes").appendChild(b);
+  });
+  $("rules").innerHTML = "";
+  (data.rules||[]).forEach(r=>{ const li=document.createElement("li"); li.textContent=r; $("rules").appendChild(li); });
+  $("checks").innerHTML = "";
+  (data.checks||[]).forEach(c=>{
+    const d=document.createElement("div"); d.className="q";
+    const q=document.createElement("div"); q.textContent=c.q;
+    const a=document.createElement("div"); a.className="ans"; a.textContent=c.a;
+    const b=document.createElement("button"); b.className="ghost"; b.textContent="Show answer";
+    b.onclick=()=>{a.style.display="block"; b.style.display="none";};
+    d.append(q,b,a); $("checks").appendChild(d);
+  });
+  $("out").style.display = "block";
+  $("out").scrollIntoView({behavior:"smooth"});
+}
+
+$("go").onclick = async () => {
+  $("go").disabled = true; $("status").textContent = "Reading the page...";
+  try{
+    const data = await callGemini([{inlineData:{mimeType:imgType,data:imgB64}},{text:"Map this page."}]);
+    pageContext = data.big_picture || "";
+    await render(data);
+    $("status").textContent = "";
+  }catch(e){ $("status").textContent = e.message; }
+  $("go").disabled = false;
+};
+
+async function drill(name){
+  $("status").textContent = "Breaking down: " + name + "...";
+  try{
+    const data = await callGemini([
+      {inlineData:{mimeType:imgType,data:imgB64}},
+      {text:`Same page. Make a new, smaller map zoomed into only this concept: "${name}". The page's big idea: ${pageContext}. Use 4 to 8 nodes.`}
+    ]);
+    await render(data);
+    $("status").textContent = "";
+  }catch(e){ $("status").textContent = e.message; }
+}
+</script>
+</body>
+</html>
